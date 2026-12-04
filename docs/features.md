@@ -106,6 +106,31 @@ nothing** and let it pass.
   (4 by default, adjustable, 0 turns it off) the slot stays quiet that day
   instead of nagging you about what you just watched.
 
+- **Start early.** Up before the schedule? Start a slot ahead of its time and
+  Engage plays it now and queues the slots that follow straight on from it, in
+  order, so a Saturday morning run due from 08:30 can begin at 08:00. None of
+  them prompts or plays again at its set time. A slot follows on when it is due
+  no more than 15 minutes (0 to 60, your choice) after the one before it
+  finishes, going by the times as scheduled. If something is already playing
+  you choose between playing now and queueing behind it.
+  - Find it as **Start early, with the slots that follow it** in a slot's edit
+    menu, or as **Start the next slot early** when you open Engage from
+    Program add-ons.
+  - For a remote key, a favourite or a skin button:
+    `RunScript(service.engage,start_early)` starts whichever slot is due next
+    today. Add a slot id to name the slot, and `play` or `queue` to answer the
+    already playing question in advance: `RunScript(service.engage,start_early,3,queue)`.
+  - It works on slots due today only, and a run stops at midnight.
+  - A slot whose running time Kodi does not know (a folder, playlist or plugin
+    favourite) counts as taking no time, so the slot after it follows on only if
+    it is due within those minutes of that slot's start.
+  - A restart of Kodi forgets the run, and the slots still waiting then prompt
+    at their set times.
+- **Clear the queue.** Stopping a queued slot starts the next one, so to give
+  up a run choose **Clear the queue** when you open Engage, or bind
+  `RunScript(service.engage,clear_queue)`. Every slot still waiting is skipped
+  for today and whatever is playing carries on.
+
 ## Managing slots
 
 - **Slot manager.** A full screen list of every slot with what it plays, when

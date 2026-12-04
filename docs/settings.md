@@ -15,6 +15,7 @@ Configure**.
 | **Show a Full Monty banner as Uber thin over playback** | Off by default. When on, a banner that would open as the Full Monty opens as Uber thin instead if something is already playing, such as a slot that follows straight on from another or the same slot twice in a row. With nothing playing the Full Monty shows as usual. |
 | **Count down to the next slot in Coming up** | Off by default. When on, the slot that plays next shows a countdown in a skin's Coming up list for the last stretch before it starts: a bar that empties and the minutes left. One switch for every slot. |
 | **Start the countdown this many minutes before** | How long the countdown runs, 5 to 120 minutes, 30 by default. |
+| **Start early: also start slots due within this many minutes of the one before finishing** | When you start a slot early, how close behind it the next slot must be due to be queued with it, 0 to 60 minutes, 15 by default. See [Start early](features.md#missed-and-early). |
 | **Show all favourites in pickers** | Off lists only video and TV favourites. |
 | **Debug logging** | Verbose logging to `kodi.log` for troubleshooting. |
 | **Test mode** | Fire all enabled slots immediately (handy for testing). |

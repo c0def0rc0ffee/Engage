@@ -6,6 +6,11 @@ JSON-backed slot store for Engage.
 Slots live in addon_data/service.engage/slots.json instead of settings.xml,
 so the user can add/remove any number of them at runtime. One-time migration
 pulls any previously configured slotN_* settings across.
+
+The store is also where the dialog side talks to the running service, which
+lives in another interpreter: a save is announced (_announce_saved), and the
+Start early and Clear the queue requests are sent from here
+(request_start_early, request_clear_queue).
 </remarks>
 """
 
@@ -28,6 +33,12 @@ DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday',
 # (scheduler.py). Kodi delivers it to Monitor.onNotification as
 # method 'Other.' + this string with ADDON_ID as the sender.
 SLOTS_SAVED_MESSAGE = 'slots_saved'
+
+# START-EARLY: the two requests script.py sends the running service the same
+# way, see request_start_early and request_clear_queue. The scheduler acts on
+# them in _on_notification.
+START_EARLY_MESSAGE = 'start_early'
+CLEAR_QUEUE_MESSAGE = 'clear_queue'
 
 # What a slot does when the banner's countdown reaches zero and nobody has
 # touched it. Same identifiers the banner's buttons return, so the scheduler
@@ -1064,6 +1075,69 @@ def _announce_saved():
         xbmc.executebuiltin('NotifyAll({},{})'.format(ADDON_ID, SLOTS_SAVED_MESSAGE))
     except Exception as e:
         _log('could not announce the save: {}'.format(e), xbmc.LOGWARNING)
+
+
+def _announce(message, data):
+    """
+    <summary>
+    Send the running service one announcement with a JSON payload.
+    </summary>
+    <param name="message">The message name; the service sees 'Other.' + this.</param>
+    <param name="data">A JSON serialisable payload.</param>
+    <returns>True when Kodi accepted the announcement, which says nothing about
+    whether the service was there to hear it.</returns>
+    <remarks>
+    Goes through the JSON-RPC method JSONRPC.NotifyAll, not the NotifyAll built
+    in _announce_saved uses, so the payload travels as JSON and never through a
+    built in's argument parsing. Whether the built in would carry a JSON payload
+    with a comma in it intact has not been tried; this route does not depend on
+    the answer.
+    </remarks>
+    """
+    try:
+        reply = json.loads(xbmc.executeJSONRPC(json.dumps({
+            'jsonrpc': '2.0', 'method': 'JSONRPC.NotifyAll', 'id': 1,
+            'params': {'sender': ADDON_ID, 'message': message, 'data': data},
+        })))
+        if 'error' in reply:
+            _log('announcing {} was refused: {}'.format(message, reply['error']), xbmc.LOGWARNING)
+            return False
+        return True
+    except Exception as e:
+        _log('could not announce {}: {}'.format(message, e), xbmc.LOGWARNING)
+        return False
+
+
+def request_start_early(slot_id=0, mode=''):
+    """
+    <summary>
+    Ask the running service to start a slot before its time, with the slots that
+    follow straight on from it (scheduler._start_early).
+    </summary>
+    <param name="slot_id">The slot's id, or 0 for whichever slot is due next today.</param>
+    <param name="mode">'play' or 'queue' to decide in advance what happens when
+    something is already playing; empty to be asked then.</param>
+    <returns>True when the request was sent.</returns>
+    <exception cref="ValueError">When slot_id is neither a whole number nor
+    empty; handle_action checks it first.</exception>
+    <remarks>
+    START-EARLY, 04/12/2026. The service does the work and says what it did in a
+    toast, since only it holds the queue and the per occurrence trackers. With
+    the service not running nothing happens at all.
+    </remarks>
+    """
+    return _announce(START_EARLY_MESSAGE, {'slot': int(slot_id or 0), 'mode': mode or ''})
+
+
+def request_clear_queue():
+    """
+    <summary>
+    Ask the running service to empty its queue of waiting slots
+    (scheduler._clear_queue).
+    </summary>
+    <returns>True when the request was sent.</returns>
+    """
+    return _announce(CLEAR_QUEUE_MESSAGE, {})
 
 
 def get_slot(slots, slot_id):

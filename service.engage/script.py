@@ -1,7 +1,9 @@
 """
 <summary>
-Entry point for the Manage slots dialog, launched by RunScript from a
-favourite or a keymap.
+Entry point for everything Engage does on request: the launcher menu when
+opened with no arguments, or one named action (Manage slots, Start early and
+Clear the queue among them) when launched by RunScript from a favourite, a
+keymap, a skin button or the settings screen.
 </summary>
 <remarks>
 Kodi can launch a script by path or by add-on id, and only one of those puts
@@ -30,19 +32,22 @@ xbmc.log('Engage script.py: invoked with argv={}'.format(sys.argv), xbmc.LOGINFO
 from resources.lib.favourites_ui import handle_action
 
 MENU_LABELS = [
+    'Start the next slot early',
+    'Clear the queue',
     'Manage slots...',
     'Open Engage settings',
     'Open Favourites screen',
     'Add a favourite...',
     'Remove a favourite...',
 ]
-MENU_ACTIONS = ['manage_slots', 'open_settings', 'open_favs', 'add_fav', 'remove_fav']
+MENU_ACTIONS = ['start_early', 'clear_queue', 'manage_slots', 'open_settings', 'open_favs',
+                'add_fav', 'remove_fav']
 
 
 def show_menu():
     """
     <summary>
-    Show the launcher menu of the five Engage actions and run the one chosen.
+    Show the launcher menu of the seven Engage actions and run the one chosen.
     </summary>
     <remarks>
     Backing out does nothing. MENU_LABELS and MENU_ACTIONS are parallel lists, so the

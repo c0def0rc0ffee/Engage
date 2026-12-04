@@ -794,6 +794,18 @@ def _edit_slot(slot_id):
     <summary>
     Edit menu for one slot. Loops so several fields can be changed in a row.
     </summary>
+    <param name="slot_id">The id of the stored slot to edit; the menu closes if it
+    is no longer in the store.</param>
+    <remarks>
+    The dispatch is by position in the menu. A list slot has one more entry than
+    the others, Coming up names at 13, so for a list slot a choice beyond 13 is
+    moved back by one before the dispatch and the numbers below then mean the
+    same for every kind: 13 Start early, 14 Duplicate, 15 Delete. Start early
+    (START-EARLY, 04/12/2026) only asks the running service through
+    slots.request_start_early and saves nothing, so the menu comes straight back.
+    Duplicate and Delete save for themselves; every other choice falls through to
+    the one save at the bottom of the loop.
+    </remarks>
     """
     while True:
         slots = store.load_slots()
@@ -844,7 +856,10 @@ def _edit_slot(slot_id):
         if is_list:
             options.append('Coming up names (Functional skin): {}'.format(
                 'what it will play' if store.row_item_of(s) else 'the list'))
+        # START-EARLY: asks the running service, saves nothing; idx 13 below,
+        # once a list slot's choice has been moved back by one.
         options += [
+            'Start early, with the slots that follow it',
             'Duplicate slot',
             '[COLOR red]Delete slot[/COLOR]',
         ]
@@ -917,6 +932,10 @@ def _edit_slot(slot_id):
         elif idx == 12:
             s['ends_at'] = not store.ends_at_of(s)
         elif idx == 13:
+            if not store.request_start_early(slot_id):
+                _notify('Could not reach the Engage service', xbmcgui.NOTIFICATION_WARNING)
+            continue
+        elif idx == 14:
             import copy
             dup = copy.deepcopy(s)
             dup['id'] = store.next_id(slots)
@@ -925,7 +944,7 @@ def _edit_slot(slot_id):
             store.save_slots(slots)
             _notify('Duplicated slot')
             continue
-        elif idx == 14:
+        elif idx == 15:
             if xbmcgui.Dialog().yesno('Engage', 'Delete "{}"?'.format(name)):
                 slots = [x for x in slots if x.get('id') != slot_id]
                 store.save_slots(slots)

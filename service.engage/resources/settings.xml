@@ -5,7 +5,8 @@
   read-only version field, the Manage slots action button, debug logging, the
   poll interval, the catch-up window and its prompt cap, the recent watch
   window, the master banner style, the switch that shows a Full Monty banner
-  as Uber thin over playback, the Coming up countdown and its minutes, the
+  as Uber thin over playback, the Coming up countdown and its minutes, the gap
+  that still counts as one run for Start early, the
   one-shot test mode, the favourites filter
   switch, the switch for the add-on API that the JellyStat dashboard uses, and
   the hidden sort order of the Manage slots window.
@@ -47,6 +48,10 @@
          Coming up list. One switch for every slot. -->
     <setting id="next_countdown" type="bool" label="Count down to the next slot in Coming up" default="false"/>
     <setting id="next_countdown_minutes" type="slider" label="Start the countdown this many minutes before" default="30" range="5,5,120" option="int" enable="eq(-1,true)"/>
+    <!-- START-EARLY. Start early takes the chosen slot and each slot after it
+         that is due no more than this long after the one before it finishes.
+         Read by scheduler._early_gap_minutes each time. -->
+    <setting id="early_run_gap" type="slider" label="Start early: also start slots due within this many minutes of the one before finishing" default="15" range="0,5,60" option="int"/>
     <setting id="test_mode" type="bool" label="Test mode (trigger all enabled slots immediately)" default="false"/>
     <setting id="show_all_favourites" type="bool" label="Show all favourites in pickers (off = video/TV only)" default="false"/>
     <!-- Starts Engage's add-on API (resources/lib/api_server.py), which listens on

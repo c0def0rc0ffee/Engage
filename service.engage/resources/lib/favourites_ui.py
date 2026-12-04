@@ -372,9 +372,15 @@ def handle_action(action, *args):
     <summary>
     Dispatch an action name from script.py or a RunScript call to the matching UI function.
     </summary>
-    <param name="action">One of manage_slots, open_settings, open_favs, add_fav, remove_fav or pick_fav.</param>
-    <param name="args">Further RunScript arguments; only pick_fav uses one, the slot number.</param>
+    <param name="action">One of manage_slots, open_settings, open_favs, add_fav, remove_fav,
+    pick_fav, start_early or clear_queue.</param>
+    <param name="args">Further RunScript arguments: pick_fav takes the slot number;
+    start_early optionally takes a slot id (none, or 0, means whichever slot is due
+    next today) and then 'play' or 'queue'.</param>
     <remarks>
+    START-EARLY: start_early and clear_queue only send a request to the running
+    service (slots.request_start_early, slots.request_clear_queue), which does the
+    work and reports it in a toast.
     An unknown name is logged as a warning and shown as a toast rather than raised.
     slot_manager is imported inside the function because it imports the favourites
     helpers from this module, and a top level import would be circular.
@@ -398,6 +404,23 @@ def handle_action(action, *args):
             pick_favourite_for_slot(args[0])
         else:
             _notify('pick_fav requires a slot number', xbmcgui.NOTIFICATION_WARNING)
+    elif action == 'start_early':
+        from resources.lib import slots as slot_store
+        slot_id = 0
+        if args and args[0]:
+            try:
+                slot_id = int(args[0])
+            except ValueError:
+                _notify('start_early takes a slot id, not "{}"'.format(args[0]),
+                        xbmcgui.NOTIFICATION_WARNING)
+                return
+        mode = args[1].strip().lower() if len(args) > 1 else ''
+        if not slot_store.request_start_early(slot_id, mode):
+            _notify('Could not reach the Engage service', xbmcgui.NOTIFICATION_WARNING)
+    elif action == 'clear_queue':
+        from resources.lib import slots as slot_store
+        if not slot_store.request_clear_queue():
+            _notify('Could not reach the Engage service', xbmcgui.NOTIFICATION_WARNING)
     else:
         _log('Unknown action: {}'.format(action), xbmc.LOGWARNING)
         _notify('Unknown action: {}'.format(action), xbmcgui.NOTIFICATION_WARNING)

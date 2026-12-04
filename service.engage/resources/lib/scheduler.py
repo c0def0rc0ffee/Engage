@@ -17,6 +17,10 @@ Kodi's Home window (id 10000) so a skin can show a "Coming up" block, and the
 next few occurrences across every slot as numbered Engage.Next.N.* properties
 for a "Coming up" list. See _publish_next for the contract and the reasons
 behind its write discipline.
+
+START-EARLY, 04/12/2026: the scheduler also takes two requests from script.py,
+Start early and Clear the queue, which arrive as announcements in
+_on_notification; see _start_early and _clear_queue.
 </remarks>
 """
 import json
@@ -32,7 +36,8 @@ import xbmcgui
 
 from resources.lib import functional_lists
 from resources.lib import slot_rules
-from resources.lib.slots import SLOTS_SAVED_MESSAGE
+from resources.lib.slots import (CLEAR_QUEUE_MESSAGE, SLOTS_SAVED_MESSAGE,
+                                 START_EARLY_MESSAGE)
 
 ADDON_ID = 'service.engage'
 DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
@@ -49,6 +54,12 @@ RECENT_WATCH_FALLBACK_HOURS = 4
 # Used only when the catchup_hours setting cannot be read. Matches the default
 # declared in resources/settings.xml and the fallback in _process_slot.
 CATCHUP_FALLBACK_HOURS = 6
+# START-EARLY: used when the early_run_gap setting cannot be read; see
+# early_run_length.
+EARLY_GAP_FALLBACK_MINUTES = 15
+# START-EARLY: a second Start early request this soon after one has been acted
+# on is a repeated key press, not a new wish, and is ignored; see _early_request.
+EARLY_REPEAT_SECONDS = 10
 # LIST-EACH: after an end inside a one episode from each show playlist, how
 # long to wait for Kodi to open the next episode before taking the end as the
 # real one, checked every EACH_END_POLL_SECONDS. A Jellyfin episode took 3.5
@@ -133,6 +144,45 @@ def occurrence_key(slot, due):
     </remarks>
     """
     return '{}-{}-{:02d}{:02d}'.format(due.strftime('%Y-%m-%d'), slot.id, slot.hour, slot.minute)
+
+
+def early_run_length(rows, gap_minutes):
+    """
+    <summary>
+    How many slots, counted from the first, make up the run that Start early
+    pulls forward together.
+    </summary>
+    <param name="rows">(due, runtime) tuples in due order, the slot being started
+    first: due a datetime, runtime its running time in whole seconds, 0 or None
+    when unknown.</param>
+    <param name="gap_minutes">How long after the one before it finishes a slot may
+    be due and still belong to the run.</param>
+    <returns>The number of leading rows in the run, at least 1 unless rows is
+    empty.</returns>
+    <remarks>
+    START-EARLY, 04/12/2026. Worked out on the times as scheduled, never on the
+    early start, since that is what makes them one sitting. The chain follows the
+    rule the Functional skin's Coming up list uses for its Ends At line
+    (coming_up_run_ends in that project's skin.functional/service.py, as it stood
+    on 04/12/2026): a slot starts at its due time or when the one before it ends,
+    whichever is later, and ends its running time after that. The skin counts a
+    slot as following on only when it is due before the one ahead of it ends.
+    Here it may also be due up to gap_minutes after that end, because slots on a
+    half hour grid playing 22 minute episodes never overlap and would otherwise
+    never form a run. An unknown running time counts as no time at all, so the
+    slot after it joins only when it is due within the gap of that slot's start.
+    </remarks>
+    """
+    gap = timedelta(minutes=max(0, int(gap_minutes or 0)))
+    count = 0
+    cursor = None
+    for due, runtime in rows:
+        if cursor is not None and due > cursor + gap:
+            break
+        start = due if cursor is None or cursor < due else cursor
+        cursor = start + timedelta(seconds=max(0, int(runtime or 0)))
+        count += 1
+    return count
 
 
 def when_label(due, now):
@@ -453,17 +503,19 @@ class EngageScheduler:
     acts on the answer.
     </summary>
     <remarks>
-    Per occurrence state (triggered, warned, cancelled, snoozed) is keyed by
+    Per occurrence state (triggered, warned, cancelled, snoozed, early) is keyed by
     occurrence_key and purged by _purge_trackers each tick once it can no longer be
     acted on. queued_next and resume_after carry the Queue Next and Stop &
     Resume After choices across the playback events _EngagePlayerMonitor reports.
+    early marks the occurrences Start early has taken over (_start_early).
     </remarks>
     """
     def __init__(self):
         """
         <summary>
-        Create the per-day trackers, the Queue Next list, the resume slot and the player
-        monitor that reports playback events back to this object.
+        Create the per-day trackers (the Start early one, early, among them), the
+        Queue Next list, the resume slot, the Start early lock and the player monitor
+        that reports playback events back to this object.
         </summary>
         <remarks>
         The player monitor is stored on self._player and never read again: it is kept
@@ -477,6 +529,14 @@ class EngageScheduler:
         self.warned = {}
         self.cancelled = {}
         self.snoozed = {}
+        # START-EARLY: occurrences queued by Start early. _process_occurrence
+        # leaves them alone, so no banner and no play at the set time; the
+        # queue plays them. See _start_early.
+        self.early = {}
+        # One Start early or Clear the queue at a time, and when the last
+        # Start early finished (time.monotonic), for EARLY_REPEAT_SECONDS.
+        self._early_lock = threading.Lock()
+        self._early_done = None
         self._warned_misconfig = set()
         # When the user picks "Queue Next" we append the (slot, key) here and
         # the player monitor fires the head of the list when current playback
@@ -1754,6 +1814,9 @@ class EngageScheduler:
         that playlist is superseded; _play_each_playlist sets the flag again when
         this slot is such a list.
         </remarks>
+        <returns>False when a list or sequence had nothing left to play, so nothing
+        was started and no end of playback will follow; True otherwise. True does
+        not promise playback: a favourite that is a folder is opened, not played.</returns>
         """
         with self._each_lock:
             self._each_playing = False
@@ -1783,7 +1846,8 @@ class EngageScheduler:
                     '{}, all watched!'.format(slot.label),
                     xbmcgui.NOTIFICATION_INFO, 6000
                 )
-            return
+                return False
+            return True
 
         if slot.kind == 'sequence':
             item = self._resolve_next_item(slot)
@@ -1798,7 +1862,8 @@ class EngageScheduler:
                     '{}, all watched!'.format(slot.label),
                     xbmcgui.NOTIFICATION_INFO, 6000
                 )
-            return
+                return False
+            return True
 
         episode = self._resolve_episode_info(slot)
         if episode and episode.get('episodeid'):
@@ -1809,6 +1874,7 @@ class EngageScheduler:
             self._log('Slot {}: no resolvable episode, activating favourite "{}"'.format(
                 slot.index + 1, slot.favourite))
             self._activate_favourite(slot.favourite)
+        return True
 
     def _apply_prompt_action(self, slot, key, action, snooze_minutes):
         """
@@ -2094,14 +2160,294 @@ class EngageScheduler:
         Play the slot at the front of the queue, if there is one. The rest
         keep their order and fire as each playback in turn ends.
         </summary>
+        <remarks>
+        An entry whose occurrence is already in triggered or cancelled is dropped
+        and the one behind it tried instead, so nothing plays twice. So is one
+        that had nothing to play (_play_slot returned False) or failed to play,
+        since no end of playback would come to fire the rest. The occurrence is
+        recorded in triggered before it is played, not after.
+        </remarks>
         """
-        if not self.queued_next:
+        while self.queued_next:
+            slot, key = self.queued_next.pop(0)
+            if key in self.triggered or key in self.cancelled:
+                self.early.pop(key, None)
+                # START-EARLY: a banner that was already open when Start early
+                # queued this occurrence may have played or cancelled it since.
+                self._log('Queued slot {} was already dealt with, moving on'.format(
+                    slot.index + 1))
+                continue
+            self._log('Firing queued slot {} ({} still waiting)'.format(
+                slot.index + 1, len(self.queued_next)))
+            # Recorded before the play, which can take seconds: a tick landing
+            # in between would otherwise find the key in no tracker and prompt.
+            self.triggered[key] = True
+            self.early.pop(key, None)
+            try:
+                started = self._play_slot(slot, key)
+            except Exception:
+                import traceback
+                self._log('Queued slot {} could not be played:\n{}'.format(
+                    slot.index + 1, traceback.format_exc()), xbmc.LOGERROR)
+                started = False
+            if started is False:
+                # Nothing started, so no end of playback is coming to fire the
+                # one behind it. Try that one now.
+                continue
             return
-        slot, key = self.queued_next.pop(0)
-        self._log('Firing queued slot {} ({} still waiting)'.format(
-            slot.index + 1, len(self.queued_next)))
-        self._play_slot(slot, key)
-        self.triggered[key] = True
+
+    def _early_gap_minutes(self):
+        """
+        <summary>
+        The early_run_gap setting: how many minutes after the slot before it
+        finishes a slot may be due and still be started early with it.
+        </summary>
+        <returns>Minutes as an int, never negative; EARLY_GAP_FALLBACK_MINUTES when
+        the setting cannot be read.</returns>
+        """
+        try:
+            minutes = xbmcaddon.Addon(ADDON_ID).getSettingInt('early_run_gap')
+        except Exception:
+            minutes = EARLY_GAP_FALLBACK_MINUTES
+        return max(0, int(minutes))
+
+    def _early_run(self, slot_id, now):
+        """
+        <summary>
+        The occurrences Start early would take: the chosen slot's showing today
+        and the slots that follow straight on from it.
+        </summary>
+        <param name="slot_id">The slot to start, or 0 for whichever is due next.</param>
+        <param name="now">The current time.</param>
+        <returns>A list of (slot, key) tuples in playing order, empty when the slot
+        has nothing due today.</returns>
+        <remarks>
+        Only today's occurrences count, and that is a hard limit, not a taste: the
+        trackers that keep a started slot quiet are purged for any date after
+        today (_purge_trackers keeps today, and yesterday while the catch-up window
+        still reaches it), so an occurrence taken from tomorrow would come back.
+        A run therefore also ends at midnight. Occurrences are gathered as
+        _publish_next gathers them, so one already played, cancelled or beyond the
+        catch-up window is not offered, a list slot with nothing left is left out,
+        and each row's running time is the one the Coming up list shows. An
+        occurrence already waiting in the queue is skipped. Which slots follow on
+        is early_run_length.
+        </remarks>
+        """
+        slots = self._reload_slots()
+        upcoming = sorted(
+            ((due, key, slot) for slot in slots for due, key in self._occurrences(slot, now)),
+            key=lambda entry: entry[0])
+        upcoming = self._drop_spent_rows(upcoming)
+        queued = {k for _, k in self.queued_next}
+        shown = {}
+        today = []
+        for due, key, slot in upcoming:
+            nth = shown.get(slot.id, 0)
+            shown[slot.id] = nth + 1
+            if due.date() != now.date() or key in queued:
+                continue
+            today.append((due, key, slot, nth))
+        first = 0
+        if slot_id:
+            first = next((i for i, row in enumerate(today) if row[2].id == slot_id), None)
+            if first is None:
+                return []
+        run = today[first:]
+        length = early_run_length(
+            [(due, self._row_runtime(slot, nth, key)) for due, key, slot, nth in run],
+            self._early_gap_minutes())
+        return [(slot, key) for _due, key, slot, _nth in run[:length]]
+
+    def _start_early(self, slot_id=0, mode=''):
+        """
+        <summary>
+        Start a slot before its time, with the slots that follow straight on from
+        it queued behind it, and keep every one of them quiet at its set time.
+        </summary>
+        <param name="slot_id">The slot to start, or 0 for whichever is due next
+        today.</param>
+        <param name="mode">'play' to start now, 'queue' to go behind what is
+        playing; anything else asks when something is playing and plays when
+        nothing is.</param>
+        <remarks>
+        START-EARLY, 04/12/2026. Asked for so a Saturday morning run of slots due
+        from 08:30 can be started at 08:00 without the banners arriving again from
+        08:30 on. The first slot plays through _play_slot and is recorded in
+        triggered like any played slot. The rest join the back of queued_next and
+        are recorded in early, which _process_occurrence honours, so they neither
+        prompt nor auto play at their set times; each is recorded in triggered as
+        the queue plays it. A snooze running on any of them is dropped.
+
+        With something already playing, Play now stops it first with
+        _stopping_on_purpose raised, as _stop_and_requeue does, so that stop does
+        not fire the queue. Queue next puts the whole run behind it instead.
+
+        Runs on its own thread (see _on_notification), beside the scheduler's
+        tick. If a banner for one of these occurrences is open at that moment its
+        answer is still applied; _start_next_queued then skips the entry when the
+        banner has already played or cancelled it.
+
+        One request at a time: a second arriving while this one is still at work
+        (a double press) is dropped. The first slot is recorded in triggered and
+        the rest queued before anything is stopped or played, so a tick in between
+        finds every key accounted for, and a play that fails still leaves the rest
+        queued. Whenever that leaves the queue with nothing playing to end (the
+        first slot had nothing to play or failed, or what was playing ended while
+        the choice was open) the head of the queue is started at once.
+
+        Not handled: a favourite that opens a folder instead of playing starts no
+        playback, so the queue behind it waits for the next playback to end. The
+        queue and the trackers live in memory, so a Kodi restart forgets the run
+        and the remaining slots prompt at their set times.
+        </remarks>
+        """
+        if not self._early_lock.acquire(False):
+            self._log('Start early: another request is still being acted on, ignoring this one')
+            return
+        try:
+            self._start_early_locked(slot_id, mode)
+        finally:
+            self._early_done = time.monotonic()
+            self._early_lock.release()
+
+    def _start_early_locked(self, slot_id, mode):
+        """
+        <summary>
+        The work of _start_early, which holds _early_lock around it.
+        </summary>
+        <param name="slot_id">As _start_early.</param>
+        <param name="mode">As _start_early.</param>
+        """
+        now = datetime.now()
+        run = self._early_run(slot_id, now)
+        if not run:
+            if slot_id:
+                message = 'That slot has nothing due today, or is switched off, so there is nothing to start early.'
+            else:
+                message = 'Nothing is due today, so there is nothing to start early.'
+            self._log('Start early: nothing due today for slot id {}'.format(slot_id or 'next'))
+            xbmcgui.Dialog().notification('Engage', message, xbmcgui.NOTIFICATION_INFO, 6000)
+            return
+        player = xbmc.Player()
+        playing = player.isPlaying()
+        first_slot = run[0][0]
+        if playing and mode not in ('play', 'queue'):
+            choice = xbmcgui.Dialog().select(
+                'Start {} early'.format(first_slot.label),
+                ['Play now, stopping what is playing', 'Queue after what is playing'])
+            if choice < 0:
+                self._log('Start early: backed out of the choice, nothing changed')
+                return
+            mode = 'play' if choice == 0 else 'queue'
+        if not playing:
+            mode = 'play'
+
+        waiting = run if mode == 'queue' else run[1:]
+        for slot, key in waiting:
+            self.snoozed.pop(key, None)
+            self.early[key] = True
+        self.queued_next.extend(waiting)
+        if mode == 'queue':
+            message = '{} queued early, {} in all.'.format(first_slot.label, len(run))
+            if not xbmc.Player().isPlaying():
+                # What was playing ended while the choice was open, so no end
+                # of playback is coming to fire the queue.
+                self._log('Start early: playback ended before the run was queued, starting it now')
+                self._start_next_queued()
+        else:
+            slot, key = run[0]
+            self.snoozed.pop(key, None)
+            self.triggered[key] = True
+            if playing:
+                self._stopping_on_purpose = True
+                try:
+                    player.stop()
+                    xbmc.sleep(800)  # let the stop settle before opening the slot
+                finally:
+                    self._stopping_on_purpose = False
+            try:
+                started = self._play_slot(slot, key)
+            except Exception:
+                import traceback
+                self._log('Start early: slot {} could not be played:\n{}'.format(
+                    slot.index + 1, traceback.format_exc()), xbmc.LOGERROR)
+                started = False
+            if started is False:
+                self._start_next_queued()
+            if waiting:
+                message = '{} started early, {} more queued.'.format(slot.label, len(waiting))
+            else:
+                message = '{} started early.'.format(slot.label)
+        self._log('Start early ({}): {}'.format(
+            mode, ', '.join('slot {} [{}]'.format(s.index + 1, k) for s, k in run)))
+        xbmcgui.Dialog().notification('Engage', message, xbmcgui.NOTIFICATION_INFO, 5000)
+        self._publish_next('started early')
+
+    def _clear_queue(self):
+        """
+        <summary>
+        Empty the queue, giving up every slot waiting in it for today.
+        </summary>
+        <remarks>
+        START-EARLY, 04/12/2026. A stop counts as the end of playback and starts
+        the next queued slot, so without this a run started early could only be
+        abandoned by stopping each slot in turn. Every occurrence in the queue is
+        recorded in cancelled, whether Start early or a banner's Queue Next put it
+        there, so none comes back as a banner later today. Whatever is playing is
+        left playing. Waits for a Start early still at work, so the queue it
+        empties is the finished one.
+        </remarks>
+        """
+        with self._early_lock:
+            dropped, self.queued_next = self.queued_next, []
+        for _slot, key in dropped:
+            self.early.pop(key, None)
+            self.snoozed.pop(key, None)
+            self.cancelled[key] = True
+        if dropped:
+            message = 'Queue cleared, {} skipped for today.'.format(
+                '1 slot' if len(dropped) == 1 else '{} slots'.format(len(dropped)))
+        else:
+            message = 'Nothing is queued.'
+        self._log('Clear queue: {} occurrence(s) cancelled'.format(len(dropped)))
+        xbmcgui.Dialog().notification('Engage', message, xbmcgui.NOTIFICATION_INFO, 5000)
+        self._publish_next('queue cleared')
+
+    def _early_request(self, data):
+        """
+        <summary>
+        Read a Start early announcement's payload and act on it.
+        </summary>
+        <param name="data">The payload as Kodi hands it over: the JSON text of
+        {'slot': id, 'mode': 'play' or 'queue' or ''}.</param>
+        <remarks>
+        Anything unreadable is treated as no slot and no mode, which starts
+        whatever is due next. A payload that decodes to a string is decoded once
+        more, in case Kodi hands it over as JSON text wrapped in a JSON string;
+        that is a precaution, not something seen on a real box. A request within
+        EARLY_REPEAT_SECONDS of the last Start early finishing is dropped: by then
+        the first slot is recorded as played, so a repeated key press asking for
+        whatever is next would otherwise start the slot after the run.
+        </remarks>
+        """
+        slot_id, mode = 0, ''
+        try:
+            payload = json.loads(data) if data else {}
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                slot_id = slot_rules._int_or(payload.get('slot'), 0)
+                mode = str(payload.get('mode') or '')
+        except (ValueError, TypeError) as e:
+            self._log('Start early: unreadable request {!r} ({}), starting what is next'.format(
+                data, e), xbmc.LOGWARNING)
+        done = self._early_done
+        if done is not None and time.monotonic() - done < EARLY_REPEAT_SECONDS:
+            self._log('Start early: asked again within {} s of the last one, ignoring'.format(
+                EARLY_REPEAT_SECONDS))
+            return
+        self._start_early(slot_id, mode)
 
     def _resume_playback(self, info):
         """
@@ -2829,14 +3175,24 @@ class EngageScheduler:
     def _on_notification(self, sender, method, data):
         """
         <summary>
-        React to a Kodi announcement: a slot save from the Manage slots dialog, or a
-        video library change, both of which can move the next slot or its episode line.
+        React to a Kodi announcement: a slot save from the Manage slots dialog or a
+        video library change, both of which can move the next slot or its episode
+        line, or a Start early or Clear the queue request from script.py.
         </summary>
-        <param name="sender">Who announced it; ADDON_ID for the dialog's save.</param>
-        <param name="method">'Other.' + SLOTS_SAVED_MESSAGE for a save, or a
+        <param name="sender">Who announced it; ADDON_ID for the dialog's save and for
+        the two requests.</param>
+        <param name="method">'Other.' + SLOTS_SAVED_MESSAGE for a save, 'Other.' +
+        START_EARLY_MESSAGE or 'Other.' + CLEAR_QUEUE_MESSAGE for a request, or a
         VideoLibrary.* method.</param>
-        <param name="data">The announcement's JSON payload as a string.</param>
+        <param name="data">The announcement's JSON payload as a string; for Start
+        early the JSON text of {'slot': id, 'mode': 'play', 'queue' or ''}, read by
+        _early_request.</param>
         <remarks>
+        START-EARLY: a Start early or Clear the queue request from script.py
+        (slots.request_start_early, slots.request_clear_queue) also arrives here.
+        Each runs on its own thread, because it may put up a dialog and plays
+        something, and is ignored until the GUI is up.
+
         Every handled event clears the episode cache. A save, a finished scan or clean,
         and an OnUpdate carrying a playcount (an episode or film just marked watched)
         republish straight away on a short-lived thread, so the announcer is not held
@@ -2845,6 +3201,14 @@ class EngageScheduler:
         republish to the next tick.
         </remarks>
         """
+        if sender == ADDON_ID and method == 'Other.' + START_EARLY_MESSAGE:
+            if self._gui_ready:
+                threading.Thread(target=self._early_request, args=(data,), daemon=True).start()
+            return
+        if sender == ADDON_ID and method == 'Other.' + CLEAR_QUEUE_MESSAGE:
+            if self._gui_ready:
+                threading.Thread(target=self._clear_queue, daemon=True).start()
+            return
         if sender == ADDON_ID and method == 'Other.' + SLOTS_SAVED_MESSAGE:
             self._next_item_cache.clear()
             self._next_rows_cache.clear()
@@ -3077,7 +3441,7 @@ class EngageScheduler:
         for key, until in list(self.snoozed.items()):
             if key[:10] not in keep_dates and until <= now:
                 del self.snoozed[key]
-        for tracker in (self.triggered, self.warned, self.cancelled):
+        for tracker in (self.triggered, self.warned, self.cancelled, self.early):
             for key in [k for k in tracker if k[:10] not in keep_dates]:
                 del tracker[key]
         # COMING-UP-PICK-AHEAD: a pick for a day still to come stays; only one
@@ -3124,7 +3488,8 @@ class EngageScheduler:
         in its warning window: nothing happens until the set time, when it plays. Any
         queued_next entry carrying its key is dropped first, because a banner that was
         left to time out to Queue Next would otherwise play the slot a second time
-        when the current playback ends. A banner for an occurrence reached with no
+        when the current playback ends. An occurrence in early was queued by Start
+        early and is left to the queue entirely. A banner for an occurrence reached with no
         warning window (warning 0, or Kodi started right at the time) counts down
         LATE_BANNER_SECONDS from now, so its timeout action can still fire; the
         catch-up banner for an occurrence hours late keeps waiting for the user.
@@ -3132,6 +3497,8 @@ class EngageScheduler:
         """
         if key in self.triggered or key in self.cancelled:
             return
+        if key in self.early:
+            return  # START-EARLY: queued by Start early, the queue plays it
 
         warning_dt = scheduled_dt - timedelta(minutes=slot.warning)
         if now < warning_dt:
