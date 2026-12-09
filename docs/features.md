@@ -18,7 +18,12 @@ Everything Engage does, in full. The [README](../README.md) has the short versio
 - **Knows the next episode.** For TV shows it resolves the exact next
   *unwatched* episode, and skips season 0 specials until the main run is done.
   It plays it as a proper library or plugin item, so metadata and watched
-  tracking just work.
+  tracking just work. If the favourite has gone missing (after a reinstall,
+  say) Engage looks for a show in your library with exactly the favourite's
+  name, or the slot's name, and plays that instead. If the favourite now
+  points at a different show (the Jellyfin add-on renumbers shows when it
+  rebuilds the library), Engage notices the title does not match and plays the
+  show of that name.
 - **Movie sequences.** Build an ordered list of films (all the Marvel movies,
   say); each scheduled showing plays the next one you haven't watched.
 - **Binge and crossover orders.** Weave episodes from several shows into one
@@ -124,6 +129,11 @@ nothing** and let it pass.
   - A slot whose running time Kodi does not know (a folder, playlist or plugin
     favourite) counts as taking no time, so the slot after it follows on only if
     it is due within those minutes of that slot's start.
+  - If the first slot cannot be played (its favourite is missing and no show
+    of that name is in the library), nothing is started or queued, you are told
+    so, and the slot stays on Coming up to prompt at its set time.
+  - Asking again while today's slots are already queued tells you how many are
+    waiting; Clear the queue first to start afresh.
   - A restart of Kodi forgets the run, and the slots still waiting then prompt
     at their set times.
 - **Clear the queue.** Stopping a queued slot starts the next one, so to give

@@ -60,6 +60,11 @@ EARLY_GAP_FALLBACK_MINUTES = 15
 # START-EARLY: a second Start early request this soon after one has been acted
 # on is a repeated key press, not a new wish, and is ignored; see _early_request.
 EARLY_REPEAT_SECONDS = 10
+# PLAY-FAILED, 04/12/2026: what _play_slot returns when it tried and could not
+# play anything (a favourite that is missing or of no known kind), as against
+# False for a list or sequence with nothing left. Start early undoes itself on
+# this one; see _start_early_locked.
+PLAY_FAILED = 'failed'
 # LIST-EACH: after an end inside a one episode from each show playlist, how
 # long to wait for Kodi to open the next episode before taking the end as the
 # real one, checked every EACH_END_POLL_SECONDS. A Jellyfin episode took 3.5
@@ -144,6 +149,48 @@ def occurrence_key(slot, due):
     </remarks>
     """
     return '{}-{}-{:02d}{:02d}'.format(due.strftime('%Y-%m-%d'), slot.id, slot.hour, slot.minute)
+
+
+def _title_words(title):
+    """
+    <summary>
+    A show title reduced to plain lower case words, for _titles_close.
+    </summary>
+    <param name="title">A title, or None.</param>
+    <returns>The words joined by single spaces: a trailing bracketed part such as
+    a year dropped, punctuation turned into spaces and a leading "the" dropped.
+    Empty for None or a title with no letters or digits.</returns>
+    <remarks>FAV-MOVED, 09/12/2026.</remarks>
+    """
+    text = re.sub(r'\s*\([^()]*\)\s*$', '', (title or '').strip().lower())
+    words = re.sub(r'[^\w]+', ' ', text, flags=re.UNICODE).split()
+    if len(words) > 1 and words[0] == 'the':
+        words = words[1:]
+    return ' '.join(words)
+
+
+def _titles_close(library_title, name):
+    """
+    <summary>
+    Whether a library show title is close enough to a favourite or slot name to
+    trust the favourite's library number.
+    </summary>
+    <param name="library_title">The title of the show the number now points at.</param>
+    <param name="name">The favourite's title, the slot's favourite name or its label.</param>
+    <returns>True when, after _title_words, either one equals the other or holds
+    it as whole words: Doctor Who and Doctor Who (2005), The Simpsons and
+    Simpsons. False for The Simpsons and SilverHawks, or Star Trek: The Next
+    Generation and Star Trek: Lower Decks, and whenever either is empty.</returns>
+    <remarks>
+    FAV-MOVED, 09/12/2026. Kept generous on purpose: a close title keeps the
+    number, which is how Engage behaved before, so only a plainly different show
+    is ever switched.
+    </remarks>
+    """
+    a, b = _title_words(library_title), _title_words(name)
+    if not a or not b:
+        return False
+    return ' {} '.format(a) in ' {} '.format(b) or ' {} '.format(b) in ' {} '.format(a)
 
 
 def early_run_length(rows, gap_minutes):
@@ -830,15 +877,137 @@ class EngageScheduler:
         For TV show favourites, look up the next unwatched episode.
         Returns the episode dict from JSON-RPC or None for movies / non-TV / failed lookups.
         </summary>
+        <param name="slot">A favourite slot.</param>
+        <remarks>
+        FAV-FALLBACK, 04/12/2026: when the favourite itself is missing (a reinstall
+        lost favourites.xml while the library survived) the show is looked up in the
+        library by the favourite's name, then by the slot's label, through
+        _find_tvshow_by_title. A favourite that exists but is not a TV show still
+        gives None, as before. FAV-MOVED, 09/12/2026: the show the favourite
+        points at is checked by title first; see _favourite_tvshowid.
+        </remarks>
         """
         favs = self._get_favourites_raw()
         fav = next((f for f in favs if f.get('title', '').lower() == slot.favourite.lower()), None)
         if not fav:
-            return None
-        tvshowid = self._extract_tvshowid(fav)
+            tvshowid = self._find_tvshow_by_title((slot.favourite, slot.label))
+            if tvshowid is None:
+                return None
+            self._log('Slot {}: favourite "{}" is missing, using the library show of that name'.format(
+                slot.index + 1, slot.favourite), xbmc.LOGWARNING)
+            return self._get_next_unwatched(tvshowid)
+        tvshowid = self._favourite_tvshowid(slot, fav)
         if tvshowid is None:
             return None
         return self._get_next_unwatched(tvshowid)
+
+    def _favourite_tvshowid(self, slot, fav):
+        """
+        <summary>
+        The library id of the TV show a slot's favourite stands for, checked by
+        title so a stale favourite does not play some other show.
+        </summary>
+        <param name="slot">The favourite slot, for its favourite name, label and
+        number in the log.</param>
+        <param name="fav">Its favourite, one dict from Favourites.GetFavourites.</param>
+        <returns>The tvshowid to use, or None when the favourite is not a
+        videodb://tvshows/titles/ path.</returns>
+        <remarks>
+        FAV-MOVED, 09/12/2026. A favourite stores the show's library number, and
+        the Jellyfin add-on gives shows new numbers when it rebuilds the library,
+        so a favourite named The Simpsons came to play SilverHawks. The number is
+        trusted when the show it names now has a title close to the favourite's
+        title, the slot's favourite name or the slot's label (see
+        _titles_close), so a favourite named Doctor Who on Doctor Who (2005) is
+        not moved to a classic series titled exactly Doctor Who. Otherwise the
+        show is looked up by title through _find_tvshow_by_title, and the one show
+        of that name is used. When no single show has that name the number is used
+        as before, so a favourite deliberately named apart from its show keeps
+        working, and a stale one is no worse than it was.
+        </remarks>
+        """
+        tvshowid = self._extract_tvshowid(fav)
+        if tvshowid is None:
+            return None
+        names = (fav.get('title'), slot.favourite, slot.label)
+        current = self._tvshow_title(tvshowid)
+        if current is not None and any(_titles_close(current, name) for name in names):
+            return tvshowid
+        found = self._find_tvshow_by_title((slot.favourite, fav.get('title'), slot.label))
+        if found is None or found == tvshowid:
+            return tvshowid
+        self._log('Slot {}: favourite "{}" points at library show {} ("{}"), using show {} of that name instead'.format(
+            slot.index + 1, slot.favourite, tvshowid, current or 'not in the library', found),
+            xbmc.LOGWARNING)
+        return found
+
+    def _tvshow_title(self, tvshowid):
+        """
+        <summary>
+        The title of one library TV show.
+        </summary>
+        <param name="tvshowid">The show's library id.</param>
+        <returns>Its title, or None when the show is not in the library or the
+        lookup fails.</returns>
+        <remarks>FAV-MOVED, 09/12/2026; used by _favourite_tvshowid.</remarks>
+        """
+        try:
+            response = xbmc.executeJSONRPC(json.dumps({
+                'jsonrpc': '2.0',
+                'method': 'VideoLibrary.GetTVShowDetails',
+                'params': {'tvshowid': int(tvshowid), 'properties': ['title']},
+                'id': 1
+            }))
+            details = json.loads(response).get('result', {}).get('tvshowdetails') or {}
+        except Exception as e:
+            self._log('Looking up library show {} failed: {}'.format(tvshowid, e), xbmc.LOGWARNING)
+            return None
+        title = details.get('title')
+        return title if isinstance(title, str) else None
+
+    def _find_tvshow_by_title(self, names):
+        """
+        <summary>
+        The library id of the one TV show whose title is exactly one of names.
+        </summary>
+        <param name="names">Titles to try in order, such as the slot's favourite name
+        and then its label; empty ones are passed over.</param>
+        <returns>The tvshowid, or None when no title matches exactly one show.</returns>
+        <remarks>
+        FAV-FALLBACK, 04/12/2026. The match ignores case and surrounding spaces and
+        nothing else: no closest title, no partial match. Two shows with the same
+        title (a remake, say) are a tie that is logged and not settled, so the slot
+        falls back to the favourite as before rather than play the wrong show.
+        </remarks>
+        """
+        tried = set()
+        for name in names:
+            wanted = (name or '').strip().lower()
+            if not wanted or wanted in tried:
+                continue
+            tried.add(wanted)
+            try:
+                response = xbmc.executeJSONRPC(json.dumps({
+                    'jsonrpc': '2.0',
+                    'method': 'VideoLibrary.GetTVShows',
+                    'params': {'properties': ['title'],
+                               'filter': {'field': 'title', 'operator': 'is', 'value': name.strip()}},
+                    'id': 1
+                }))
+                shows = json.loads(response).get('result', {}).get('tvshows', []) or []
+            except Exception as e:
+                self._log('Looking up the show "{}" in the library failed: {}'.format(name, e),
+                          xbmc.LOGWARNING)
+                continue
+            ids = [show.get('tvshowid') for show in shows
+                   if (show.get('title') or '').strip().lower() == wanted
+                   and isinstance(show.get('tvshowid'), int)]
+            if len(ids) == 1:
+                return ids[0]
+            if len(ids) > 1:
+                self._log('{} shows in the library are called "{}", not choosing one'.format(
+                    len(ids), name), xbmc.LOGWARNING)
+        return None
 
     def _get_favourites_raw(self):
         """
@@ -1542,7 +1711,7 @@ class EngageScheduler:
                     if f.get('title', '').lower() == slot.favourite.lower()), None)
         if not fav:
             return []
-        tvshowid = self._extract_tvshowid(fav)
+        tvshowid = self._favourite_tvshowid(slot, fav)
         if tvshowid is not None:
             data = json.loads(xbmc.executeJSONRPC(json.dumps({
                 'jsonrpc': '2.0', 'method': 'VideoLibrary.GetEpisodes',
@@ -1814,9 +1983,11 @@ class EngageScheduler:
         that playlist is superseded; _play_each_playlist sets the flag again when
         this slot is such a list.
         </remarks>
-        <returns>False when a list or sequence had nothing left to play, so nothing
-        was started and no end of playback will follow; True otherwise. True does
-        not promise playback: a favourite that is a folder is opened, not played.</returns>
+        <returns>False when a list or sequence had nothing left to play, and
+        PLAY_FAILED when a favourite slot found no episode and its favourite could not
+        be opened either (PLAY-FAILED, 04/12/2026); in both cases nothing was started
+        and no end of playback will follow. True otherwise, which does not promise
+        playback: a favourite that is a folder is opened, not played.</returns>
         """
         with self._each_lock:
             self._each_playing = False
@@ -1870,10 +2041,45 @@ class EngageScheduler:
             self._log('Slot {}: playing next unwatched {}'.format(
                 slot.index + 1, self._episode_label(episode)))
             self._play_episode(episode)
+        elif self._open_moved_show(slot):
+            pass
         else:
             self._log('Slot {}: no resolvable episode, activating favourite "{}"'.format(
                 slot.index + 1, slot.favourite))
-            self._activate_favourite(slot.favourite)
+            if not self._activate_favourite(slot.favourite):
+                return PLAY_FAILED
+        return True
+
+    def _open_moved_show(self, slot):
+        """
+        <summary>
+        Open the show's folder in the library when a TV show favourite's stored
+        number has moved to another show, in place of opening the favourite itself.
+        </summary>
+        <param name="slot">A favourite slot that found no episode to play.</param>
+        <returns>True when the folder was opened; False when the favourite is not a
+        TV show, is missing, or still points at the right show, and the caller
+        activates the favourite as before.</returns>
+        <remarks>
+        FAV-MOVED, 09/12/2026. A show with every episode watched has no next
+        episode, so _play_slot opens the favourite, whose stale path would show
+        some other show. The folder opened is the one _favourite_tvshowid settles
+        on, in the window the favourite names, or Videos when it names none.
+        </remarks>
+        """
+        fav = next((f for f in self._get_favourites_raw()
+                    if f.get('title', '').lower() == slot.favourite.lower()), None)
+        if not fav:
+            return False
+        stored = self._extract_tvshowid(fav)
+        tvshowid = self._favourite_tvshowid(slot, fav)
+        if stored is None or tvshowid is None or tvshowid == stored:
+            return False
+        cmd = 'ActivateWindow({},videodb://tvshows/titles/{}/,return)'.format(
+            fav.get('window') or 'Videos', tvshowid)
+        xbmc.executebuiltin(cmd)
+        self._log('Slot {}: no episode left to play, opened the show instead: {}'.format(
+            slot.index + 1, cmd))
         return True
 
     def _apply_prompt_action(self, slot, key, action, snooze_minutes):
@@ -2190,7 +2396,7 @@ class EngageScheduler:
                 self._log('Queued slot {} could not be played:\n{}'.format(
                     slot.index + 1, traceback.format_exc()), xbmc.LOGERROR)
                 started = False
-            if started is False:
+            if started is False or started == PLAY_FAILED:
                 # Nothing started, so no end of playback is coming to fire the
                 # one behind it. Try that one now.
                 continue
@@ -2291,10 +2497,13 @@ class EngageScheduler:
         One request at a time: a second arriving while this one is still at work
         (a double press) is dropped. The first slot is recorded in triggered and
         the rest queued before anything is stopped or played, so a tick in between
-        finds every key accounted for, and a play that fails still leaves the rest
-        queued. Whenever that leaves the queue with nothing playing to end (the
-        first slot had nothing to play or failed, or what was playing ended while
-        the choice was open) the head of the queue is started at once.
+        finds every key accounted for. A first slot that could not be played
+        (PLAY_FAILED, or an exception) undoes the whole request through
+        _undo_early_start (PLAY-FAILED, 04/12/2026). One that merely had nothing
+        left to play hands over: whenever the queue is left with nothing playing to
+        end (that, or what was playing ended while the choice was open) the head of
+        the queue is started at once. A request that finds every slot due today
+        already queued says so rather than that nothing is due.
 
         Not handled: a favourite that opens a folder instead of playing starts no
         playback, so the queue behind it waits for the next playback to end. The
@@ -2322,11 +2531,20 @@ class EngageScheduler:
         now = datetime.now()
         run = self._early_run(slot_id, now)
         if not run:
-            if slot_id:
+            today = now.strftime('%Y-%m-%d')
+            held = [k for s, k in self.queued_next
+                    if k[:10] == today and (not slot_id or s.id == slot_id)]
+            if held:
+                # PLAY-FAILED: _early_run passes over what is already queued, so
+                # without this a second press reads as nothing being due at all.
+                count = len(held)
+                message = '{} already queued. Clear the queue to start again.'.format(
+                    '1 slot is' if count == 1 else '{} slots are'.format(count))
+            elif slot_id:
                 message = 'That slot has nothing due today, or is switched off, so there is nothing to start early.'
             else:
                 message = 'Nothing is due today, so there is nothing to start early.'
-            self._log('Start early: nothing due today for slot id {}'.format(slot_id or 'next'))
+            self._log('Start early: nothing to start for slot id {}: {}'.format(slot_id or 'next', message))
             xbmcgui.Dialog().notification('Engage', message, xbmcgui.NOTIFICATION_INFO, 6000)
             return
         player = xbmc.Player()
@@ -2372,7 +2590,10 @@ class EngageScheduler:
                 import traceback
                 self._log('Start early: slot {} could not be played:\n{}'.format(
                     slot.index + 1, traceback.format_exc()), xbmc.LOGERROR)
-                started = False
+                started = PLAY_FAILED
+            if started == PLAY_FAILED:
+                self._undo_early_start(slot, key, waiting)
+                return
             if started is False:
                 self._start_next_queued()
             if waiting:
@@ -2383,6 +2604,39 @@ class EngageScheduler:
             mode, ', '.join('slot {} [{}]'.format(s.index + 1, k) for s, k in run)))
         xbmcgui.Dialog().notification('Engage', message, xbmcgui.NOTIFICATION_INFO, 5000)
         self._publish_next('started early')
+
+    def _undo_early_start(self, slot, key, waiting):
+        """
+        <summary>
+        Put things back as they were when the slot Start early began with could not
+        be played: it is no longer recorded as played and nothing stays queued
+        behind it.
+        </summary>
+        <param name="slot">The first slot of the run, the one that failed.</param>
+        <param name="key">Its occurrence key.</param>
+        <param name="waiting">The (slot, key) entries this request queued behind it.</param>
+        <remarks>
+        PLAY-FAILED, 04/12/2026. Asked for after a reinstall lost every favourite:
+        The Simpsons was recorded as played and dropped off Coming up, and the four
+        slots behind it were queued and each failed in turn as unrelated playback
+        ended. Now the slot stays on Coming up and still prompts at its set time.
+        Only the entries this request added are taken out of the queue; anything
+        queued before it is left alone. Whatever was playing has already been
+        stopped when Play now was chosen, and is not restarted.
+        </remarks>
+        """
+        self.triggered.pop(key, None)
+        mine = {k for _s, k in waiting}
+        self.queued_next = [entry for entry in self.queued_next if entry[1] not in mine]
+        for k in mine:
+            self.early.pop(k, None)
+        self._log('Start early: slot {} [{}] could not be played, nothing started or queued'.format(
+            slot.index + 1, key), xbmc.LOGWARNING)
+        xbmcgui.Dialog().notification(
+            'Engage',
+            'Could not start {} early, so nothing was queued. See kodi.log.'.format(slot.label),
+            xbmcgui.NOTIFICATION_WARNING, 6000)
+        self._publish_next('start early failed')
 
     def _clear_queue(self):
         """
@@ -2625,7 +2879,7 @@ class EngageScheduler:
         fav = next((f for f in favs if f.get('title', '').lower() == slot.favourite.lower()), None)
         if not fav:
             return None
-        tvshowid = self._extract_tvshowid(fav)
+        tvshowid = self._favourite_tvshowid(slot, fav)
         if tvshowid is not None:
             return self._last_played_in_show(tvshowid)
         movieid = self._extract_movieid(fav)
@@ -2813,7 +3067,7 @@ class EngageScheduler:
         fav = next((f for f in favs if f.get('title', '').lower() == slot.favourite.lower()), None)
         if not fav:
             return None
-        tvshowid = self._extract_tvshowid(fav)
+        tvshowid = self._favourite_tvshowid(slot, fav)
         if tvshowid is not None:
             episode = self._get_next_unwatched(tvshowid)
             if episode and episode.get('episodeid'):

@@ -416,13 +416,14 @@ def test_defect_fixes():
     equal(queued(sched), [key(2, 9, 0), key(3, 9, 30)], 'with the rest still queued behind it')
     T.PLAYING[0] = False
 
-    # The first slot fails to play: the rest are still queued and the next starts.
+    # PLAY-FAILED, 04/12/2026: the first slot raises while being played, so the
+    # whole request is undone rather than handed to the next slot.
     sched = make(times)
     recorder(sched, result={key(1, 8, 30): RuntimeError('library went away')})
     sched._start_early(1)
-    equal(sched.played, [key(2, 9, 0)], 'a first slot that fails hands over to the next in the run')
-    equal(queued(sched), [key(3, 9, 30)], 'and the one after that is still queued')
-    check(key(1, 8, 30) in sched.triggered, 'the failed slot does not prompt again')
+    equal(sched.played, [], 'a first slot that raises starts nothing else')
+    equal(queued(sched), [], 'and queues nothing behind it')
+    check(key(1, 8, 30) not in sched.triggered, 'the failed slot is not recorded as played')
     T.PLAYING[0] = False
 
     # The first slot, and then a queued one, has nothing left to play.
@@ -453,12 +454,154 @@ def test_defect_fixes():
     check(any('switched off' in str(n) for n in T.NOTIFIED), 'a disabled slot is named as a possible reason')
 
 
+def test_play_failed():
+    """
+    <summary>
+    PLAY-FAILED, 04/12/2026: a first slot whose favourite is missing undoes Start
+    early, stays on Coming up and still prompts at its set time; a second press
+    while today's run is queued says it is queued; a queued slot that fails hands
+    over to the next.
+    </summary>
+    """
+    save_run((1, 8, 30), (2, 9, 0), (3, 9, 30))
+    times = {1: 1320, 2: 1320, 3: 1320}
+
+    # The favourite is missing: _play_slot reports PLAY_FAILED.
+    sched = make(times)
+    at(clock(8, 0))
+    sched.queued_next.append((scheduler.Slot(dict(store.new_slot(favourite='Older', day='Wednesday'),
+                                                   id=9, label='Older', hour=7, minute=0)),
+                              key(9, 7, 0)))
+
+    def fails(slot, k=None):
+        """<summary>A favourite slot whose favourite has gone.</summary>"""
+        sched.played.append(k)
+        return scheduler.PLAY_FAILED
+
+    sched._play_slot = fails
+    sched._start_early(1)
+    equal(sched.played, [key(1, 8, 30)], 'the failed slot is tried once')
+    check(key(1, 8, 30) not in sched.triggered, 'it is not recorded as played')
+    equal(queued(sched), [key(9, 7, 0)], 'what this request queued is taken out, what was there before stays')
+    equal(sched.early, {}, 'and nothing is left marked as started early')
+    check(any('Could not start Show 1 early' in str(n) for n in T.NOTIFIED), 'the toast says it could not start')
+    rows = [k for slot in sched._reload_slots() for _due, k in sched._occurrences(slot, clock(8, 0))]
+    check(key(1, 8, 30) in rows, 'the slot is still on Coming up')
+    sched._play_slot = lambda slot, k=None: sched.played.append(k)
+    sched.queued_next = []
+    at(clock(8, 30))
+    sched._tick()
+    check(any(b[0] == key(1, 8, 30) for b in sched.banners), 'and it still prompts at its set time')
+    T.PLAYING[0] = False
+
+    # A second press while the rest of today is queued says so.
+    sched = make(times)
+    at(clock(8, 0))
+    sched._start_early(1)
+    del T.NOTIFIED[:]
+    sched._start_early(0)
+    check(any('2 slots are already queued' in str(n) for n in T.NOTIFIED),
+          'a press with today already queued names the queue, not nothing due')
+    check(not any('Nothing is due today' in str(n) for n in T.NOTIFIED), 'and does not say nothing is due')
+    T.PLAYING[0] = False
+
+    # A queued slot that fails hands over to the one behind it.
+    sched = make(times)
+    at(clock(8, 0))
+    sched._start_early(1)
+    played = []
+
+    def second_fails(slot, k=None):
+        """<summary>The second slot's favourite has gone; the third plays.</summary>"""
+        played.append(k)
+        if k == key(2, 9, 0):
+            return scheduler.PLAY_FAILED
+        T.PLAYING[0] = True
+        return True
+
+    sched._play_slot = second_fails
+    T.PLAYING[0] = False
+    sched._on_playback_ended()
+    equal(played, [key(2, 9, 0), key(3, 9, 30)], 'a queued slot that fails passes to the next')
+    equal(queued(sched), [], 'with nothing stranded')
+    T.PLAYING[0] = False
+
+
+def test_play_slot_reports_missing_favourite():
+    """
+    <summary>
+    PLAY-FAILED, 04/12/2026: the real _play_slot returns PLAY_FAILED when no
+    episode is found and the favourite cannot be opened, True when it can.
+    </summary>
+    """
+    save_run((1, 8, 30))
+    sched = scheduler.EngageScheduler()
+    slot = sched._reload_slots()[0]
+    sched._resolve_episode_info = lambda s: None
+    sched._activate_favourite = lambda name: False
+    equal(sched._play_slot(slot, key(1, 8, 30)), scheduler.PLAY_FAILED, 'a missing favourite is a failure')
+    sched._activate_favourite = lambda name: True
+    equal(sched._play_slot(slot, key(1, 8, 30)), True, 'an opened favourite is not')
+
+
+def test_library_fallback():
+    """
+    <summary>
+    FAV-FALLBACK, 04/12/2026: a favourite slot whose favourite is missing finds its
+    show in the library by exact title, never by a near one, and a tie is refused.
+    </summary>
+    """
+    real = T.xbmc.executeJSONRPC
+    library = {'shows': []}
+    asked = []
+
+    def rpc(request):
+        """<summary>A library with library['shows'] and no favourites.</summary>"""
+        req = json.loads(request)
+        method = req['method']
+        if method == 'Favourites.GetFavourites':
+            return json.dumps({'result': {'favourites': []}})
+        if method == 'VideoLibrary.GetTVShows':
+            asked.append(req['params']['filter']['value'])
+            return json.dumps({'result': {'tvshows': library['shows']}})
+        if method == 'VideoLibrary.GetEpisodes':
+            return json.dumps({'result': {'episodes': [
+                {'episodeid': 100 + req['params']['tvshowid'], 'season': 1, 'episode': 1, 'title': 'Pilot'}]}})
+        return json.dumps({'result': {}})
+
+    T.xbmc.executeJSONRPC = rpc
+    try:
+        data = dict(store.new_slot(favourite='The Simpsons', day='Wednesday'),
+                    id=1, label='Simpsons at six', hour=18, minute=0)
+        slot = scheduler.Slot(data)
+        sched = scheduler.EngageScheduler()
+
+        library['shows'] = [{'tvshowid': 7, 'title': 'the simpsons '}]
+        episode = sched._resolve_episode_info(slot)
+        equal(episode and episode['episodeid'], 107, 'the show is found by the favourite name, case aside')
+        equal(asked[0], 'The Simpsons', 'asked for by the favourite name first')
+
+        library['shows'] = [{'tvshowid': 8, 'title': 'The Simpsons Movie'}]
+        equal(sched._resolve_episode_info(slot), None, 'a title that only starts the same is not taken')
+
+        library['shows'] = [{'tvshowid': 7, 'title': 'The Simpsons'}, {'tvshowid': 9, 'title': 'The Simpsons'}]
+        equal(sched._resolve_episode_info(slot), None, 'two shows of that title are not chosen between')
+
+        library['shows'] = []
+        del asked[:]
+        equal(sched._resolve_episode_info(slot), None, 'no show, no episode')
+        equal(asked, ['The Simpsons', 'Simpsons at six'], 'the slot label is tried after the favourite name')
+    finally:
+        T.xbmc.executeJSONRPC = real
+
+
 def main():
     """<summary>Run every test and exit non zero if any check failed.</summary>"""
     for test in (test_run_length, test_start_early_plays_first_queues_rest,
                  test_autoopen_waits_in_queue, test_next_slot_when_no_id, test_today_only,
                  test_while_playing, test_clear_queue, test_queue_skips_dealt_with,
-                 test_requests, test_defect_fixes):
+                 test_requests, test_defect_fixes, test_play_failed,
+                 test_play_slot_reports_missing_favourite, test_library_fallback):
         print('running {}'.format(test.__name__))
         try:
             test()
